@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "MediaTrace",
-  "version": "1.0.15",
+  "version": "1.0.18",
   "description": "发现当前网页中的 M3U8 与 MP4 地址，并读取媒体时长。",
   "icons": {
     "16": "assets/icons/icon-16.png",
@@ -11,9 +11,19 @@
     "256": "assets/icons/icon-256.png",
     "512": "assets/icons/icon-512.png"
   },
-  "permissions": ["storage", "tabs", "webRequest", "nativeMessaging"],
-  "host_permissions": ["<all_urls>"],
-  "background": { "service_worker": "src/background.bundle.js" },
+  "permissions": [
+    "storage",
+    "tabs",
+    "webRequest",
+    "webNavigation",
+    "nativeMessaging"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "src/background.bundle.js"
+  },
   "action": {
     "default_title": "MediaTrace",
     "default_popup": "src/popup/popup.html",
@@ -28,24 +38,47 @@
   },
   "content_scripts": [
     {
-      "matches": ["<all_urls>"],
-      "js": ["src/content.js"],
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "src/content.js"
+      ],
       "run_at": "document_start",
       "all_frames": true
     },
     {
-      "matches": ["<all_urls>"],
-      "js": ["src/adapters/traffic-main.js"],
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "src/adapters/traffic-main.js"
+      ],
       "run_at": "document_start",
       "world": "MAIN",
       "all_frames": true
     },
     {
-      "matches": ["https://*.douyu.com/*"],
-      "js": ["src/adapters/douyu-main.js"],
+      "matches": [
+        "https://*.douyu.com/*"
+      ],
+      "js": [
+        "src/adapters/douyu-main.js"
+      ],
       "run_at": "document_start",
       "world": "MAIN",
       "all_frames": false
     }
-  ]
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "src/adapters/traffic-main.js"
+      ],
+      "matches": [
+        "https://*.bilibili.com/*"
+      ]
+    }
+  ],
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA1zZBPhxX980PodXE9wXKXuonFmIPR5pHCGx6UDmg43WhhSaiO6zwdUs3WEpnabwbbYYBjzsMvd2RWW4JS08J/D8a2CojvPLSbsztDZgMUx0Uzgco5gOsT5WF3qibGfXtAGQmlYLB+wzsmxia81EaEMfVZDyI8LMJYS4NBp7xZ7XoFTuozdKsOMTVtIkZ75StCZnF+NGqveV7xdrH4YrcKDKNJ+V4xwMRiGcPGDbASJF/0Zb9f3SkqYGj/yqJNLN8mVDqoto4xuFkXCkd+wwIW4n3DvCUm2QTS0fzuZSHO9jOv6Pa9WSP3x1ed7PMlM4ZJLUU6FHo8h1bKiebRzkizwIDAQAB"
 }

@@ -1,11 +1,29 @@
 (() => {
   const api = globalThis.browser ?? globalThis.chrome;
+  const topLevelDocument = window === top;
+  const documentToken = topLevelDocument
+    ? (globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`) : null;
   const seen = new Set();
   let dashScanTimer;
   let lastBilibiliDashSignature = "";
   let hasBilibiliRuntimePlayinfo = false;
+  const initialDocumentPath = location.pathname;
   const remoteSeekUntil = new WeakMap();
   const webSeekTimers = new WeakMap();
+
+  function installBilibiliMainWorldBridge() {
+    if (!topLevelDocument || !/(?:^|\.)bilibili\.com$/i.test(location.hostname)) return;
+    try {
+      const script = document.createElement("script");
+      script.src = api.runtime.getURL("src/adapters/traffic-main.js");
+      script.dataset.mediatraceBridge = "bilibili";
+      script.addEventListener("load", () => script.remove(), { once: true });
+      script.addEventListener("error", () => script.remove(), { once: true });
+      (document.documentElement || document.head).append(script);
+    } catch { /* manifest MAIN-world injection may already be active */ }
+  }
+
+  installBilibiliMainWorldBridge();
 
   function m4sFileKey(rawUrl) {
     try { return decodeURIComponent(new URL(rawUrl, location.href).pathname.split("/").pop() ?? "").toLowerCase(); } catch { return ""; }
@@ -24,13 +42,20 @@
     }
     const mediaUrl = value.baseUrl ?? value.base_url;
     const width = Number(value.width); const height = Number(value.height);
-    const key = typeof mediaUrl === "string" ? m4sFileKey(mediaUrl) : "";
-    if (key && /\.m4s$/i.test(key)) {
+    const fileKey = typeof mediaUrl === "string" ? m4sFileKey(mediaUrl) : "";
+    if (fileKey && /\.m4s$/i.test(fileKey)) {
       const mimeType = String(value.mimeType ?? value.mime_type ?? "").toLowerCase();
       const codecs = String(value.codecs ?? "").toLowerCase();
       const mediaTrack = trackHint ?? (mimeType.startsWith("audio/") || /^mp4a|^ec-3|^ac-3/.test(codecs)
-        || /302\d{2}\.m4s$/i.test(key) ? "audio" : "video");
-      results.set(key, { key, url: new URL(mediaUrl, location.href).href, mediaTrack, width, height,
+        || /302\d{2}\.m4s$/i.test(fileKey) ? "audio" : "video");
+      const resolvedUrl = new URL(mediaUrl, location.href).href;
+      // A filename is useful for matching a captured request, but is not a
+      // representation identity. Bilibili may reuse filenames across nested
+      // playinfo branches/CDNs, which previously overwrote other qualities.
+      const key = [mediaTrack, Number(value.id) || 0, codecs || "unknown",
+        Number.isFinite(width) ? width : 0, Number.isFinite(height) ? height : 0,
+        resolvedUrl].join("|").toLowerCase();
+      results.set(key, { key, fileKey, url: resolvedUrl, mediaTrack, width, height,
         qualityId: Number(value.id) || null, bandwidth: Number(value.bandwidth) || 0,
         size: Number(value.size) || null,
         backupUrls: (value.backupUrl ?? value.backup_url ?? []).filter?.((url) => typeof url === "string") ?? [],
@@ -98,7 +123,9 @@
 
   function scanBilibiliDashMetadata() {
     if (!/(?:^|\.)bilibili\.com$/i.test(location.hostname)) return;
-    if (hasBilibiliRuntimePlayinfo) return;
+    // Bilibili keeps the original SSR script in the DOM across SPA routes.
+    // It is authoritative only for the document it was embedded into.
+    if (location.pathname !== initialDocumentPath) return;
     const results = new Map();
     const qualityLabels = new Map();
     let dashDuration = null;
@@ -128,7 +155,9 @@
     if (signature === lastBilibiliDashSignature) return;
     lastBilibiliDashSignature = signature;
     try {
-      const pending = api.runtime.sendMessage({ type: "BILIBILI_DASH_METADATA", source, duration: dashDuration, entries: [...results.values()] });
+      const pending = api.runtime.sendMessage({ type: "BILIBILI_DASH_METADATA", source,
+        pageUrl: topLevelDocument ? location.href : null, documentToken,
+        duration: dashDuration, entries: [...results.values()] });
       if (pending?.catch) pending.catch(() => {});
     } catch { /* extension context may have been invalidated */ }
   }
@@ -148,6 +177,8 @@
       const pending = api.runtime.sendMessage({
         type: "BILIBILI_DASH_METADATA",
         source,
+        pageUrl: topLevelDocument ? location.href : null,
+        documentToken,
         duration: findDashDuration(data),
         entries: [...results.values()]
       });
@@ -176,7 +207,8 @@
     if (seen.has(url) || !youtubeMedia && !declaredMedia && !declaredByUrl && !douyinPlay && !(/\.(?:m3u8|mp4|flv|ts|m4s|cmfv|cmfa)(?:$|[?#])/i.test(url))) return;
     seen.add(url);
     try {
-      const pending = api.runtime.sendMessage({ type: "DISCOVERED_URL", url, source, contentType });
+      const pending = api.runtime.sendMessage({ type: "DISCOVERED_URL", url, source, contentType,
+        pageUrl: topLevelDocument ? location.href : null, documentToken });
       if (pending?.catch) pending.catch(() => {});
     } catch { /* extension context may have been invalidated */ }
   }
@@ -194,32 +226,40 @@
   function observeNavigation() {
     if (window !== top) return;
     let currentUrl = location.href;
-    const notifyIfChanged = () => {
-      if (location.href === currentUrl) return;
-      currentUrl = location.href;
+    const resetPageDiscoveryState = () => {
       seen.clear();
       lastBilibiliDashSignature = "";
       hasBilibiliRuntimePlayinfo = false;
       scheduleBilibiliDashScan();
+    };
+    const sendPageChanged = (url, reason, forceReset = false, changedAt = Date.now()) => {
+      resetPageDiscoveryState();
       try {
-        const pending = api.runtime.sendMessage({ type: "PAGE_NAVIGATED", url: currentUrl });
+        const pending = api.runtime.sendMessage({ type: "PAGE_NAVIGATED", url,
+          reason, forceReset, changedAt, documentToken });
         if (pending?.catch) pending.catch(() => {});
       } catch { /* extension context may have been invalidated */ }
       queueMicrotask(() => scan());
     };
-    for (const method of ["pushState", "replaceState"]) {
-      const original = history[method];
-      history[method] = function (...args) {
-        const result = original.apply(this, args);
-        notifyIfChanged();
-        return result;
-      };
-    }
-    addEventListener("popstate", notifyIfChanged);
-    addEventListener("hashchange", notifyIfChanged);
-    // Extension isolated worlds do not always observe a site's patched History
-    // methods, so this lightweight check also covers framework-driven SPA routes.
-    setInterval(notifyIfChanged, 250);
+    // The MAIN-world bridge owns URL observation for every site. Keeping a
+    // second History/polling implementation here caused the same route to be
+    // committed twice with different timestamps.
+    addEventListener("message", (event) => {
+      if (event.source !== window) return;
+      if (event.data?.type === "MEDIATRACE_PAGE_URL_CHANGING") {
+        resetPageDiscoveryState();
+        try {
+          const pending = api.runtime.sendMessage({ type: "PAGE_NAVIGATION_STARTED",
+            url: event.data.url, changedAt: event.data.changedAt, documentToken });
+          if (pending?.catch) pending.catch(() => {});
+        } catch { /* extension context may have been invalidated */ }
+      } else if (event.data?.type === "MEDIATRACE_PAGE_URL_CHANGED") {
+        let nextUrl;
+        try { nextUrl = new URL(event.data.url, location.href).href; } catch { return; }
+        currentUrl = nextUrl;
+        sendPageChanged(nextUrl, "url-settled", false, event.data.changedAt);
+      }
+    });
   }
   function observeTraffic() {
     if (typeof PerformanceObserver !== "function") return;
@@ -277,6 +317,13 @@
     if (message?.type === "SCAN_PAGE") { scan(); return Promise.resolve({ ok: true }); }
     return undefined;
   });
+  if (topLevelDocument) {
+    try {
+      const pending = api.runtime.sendMessage({ type: "PAGE_DOCUMENT_STARTED", url: location.href,
+        documentToken });
+      if (pending?.catch) pending.catch(() => {});
+    } catch { /* extension context may have been invalidated */ }
+  }
   addEventListener("message", (event) => {
     if (event.source !== window) return;
     if (event.data?.type === "MEDIATRACE_DOUYU_MEDIA") {
@@ -285,7 +332,7 @@
       report(event.data.url, event.data.source ?? "page-network", event.data.contentType ?? "");
     } else if (event.data?.type === "MEDIATRACE_BILIBILI_PLAYINFO") {
       hasBilibiliRuntimePlayinfo = true;
-      publishBilibiliDashData(event.data.data, "window.__playinfo__");
+      publishBilibiliDashData(event.data.data, event.data.source || "window.__playinfo__");
     }
   });
   new MutationObserver((mutations) => mutations.forEach((m) => {

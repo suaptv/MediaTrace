@@ -19,15 +19,18 @@ private final class DeviceDescriptionParser: NSObject, XMLParserDelegate {
     var friendlyName = "DLNA 设备"
     var udn = ""
     var urlBase = ""
+    var deviceType = ""
     var controlURL = ""
+    var fallbackControlURLs: [String] = []
     private var text = ""
     private var inService = false
     private var serviceType = ""
+    private var serviceID = ""
     private var serviceControlURL = ""
 
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String : String] = [:]) {
         text = ""
-        if elementName == "service" { inService = true; serviceType = ""; serviceControlURL = "" }
+        if elementName == "service" { inService = true; serviceType = ""; serviceID = ""; serviceControlURL = "" }
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) { text += string }
@@ -37,10 +40,13 @@ private final class DeviceDescriptionParser: NSObject, XMLParserDelegate {
         if elementName == "friendlyName" { friendlyName = value }
         else if elementName == "UDN" { udn = value }
         else if elementName == "URLBase" { urlBase = value }
+        else if elementName == "deviceType" { deviceType = value }
         else if inService && elementName == "serviceType" { serviceType = value }
+        else if inService && elementName == "serviceId" { serviceID = value }
         else if inService && elementName == "controlURL" { serviceControlURL = value }
         else if elementName == "service" {
-            if serviceType.contains("AVTransport") { controlURL = serviceControlURL }
+            if !serviceControlURL.isEmpty { fallbackControlURLs.append(serviceControlURL) }
+            if serviceType.localizedCaseInsensitiveContains("AVTransport") || serviceID.localizedCaseInsensitiveContains("AVTransport") { controlURL = serviceControlURL }
             inService = false
         }
         text = ""
@@ -244,7 +250,8 @@ private final class DLNAService {
         return candidates.first(where: { $0.name == "en0" }) ?? candidates.first
     }
 
-    func discover() throws -> [[String: Any]] {
+    func discover() throws -> (devices: [[String: Any]], logs: [String]) {
+        var logs = ["创建 UDP Socket"]
         let socketFD = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         guard socketFD >= 0 else { throw DLNAError.message("无法创建 SSDP UDP Socket") }
         defer { close(socketFD) }
@@ -264,6 +271,7 @@ private final class DLNAService {
         guard var multicast = multicastInterface() else {
             throw DLNAError.message("没有可用的 Wi-Fi 多播网络，请连接 Wi-Fi 并允许本地网络访问")
         }
+        logs.append("使用网络接口：\(multicast.name)")
         var interfaceIndex = if_nametoindex(multicast.name)
         guard interfaceIndex != 0 else {
             throw DLNAError.message("无法获取 Wi-Fi 接口索引（\(multicast.name)）")
@@ -303,6 +311,7 @@ private final class DLNAService {
             }
         }
         guard bound == 0 else { throw DLNAError.message("绑定 SSDP 响应端口失败（errno \(errno)）") }
+        logs.append("响应端口绑定成功")
         var target = sockaddr_in()
         target.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         target.sin_family = sa_family_t(AF_INET)
@@ -329,12 +338,18 @@ private final class DLNAService {
                 }
                 throw DLNAError.message("发送 SSDP 搜索失败（\(multicast.name)，errno \(code)）")
             }
+            logs.append("已发送 M-SEARCH：\(searchTarget)")
         }
 
         var locations = Set<String>()
         var responseCount = 0
         var buffer = [UInt8](repeating: 0, count: 8192)
+        let receiveDeadline = Date().addingTimeInterval(2.2)
         while true {
+            let milliseconds = Int32(max(0, receiveDeadline.timeIntervalSinceNow * 1_000))
+            if milliseconds == 0 { break }
+            var descriptor = pollfd(fd: socketFD, events: Int16(POLLIN), revents: 0)
+            guard poll(&descriptor, 1, milliseconds) > 0 else { break }
             let count = recv(socketFD, &buffer, buffer.count - 1, 0)
             if count <= 0 { break }
             responseCount += 1
@@ -345,28 +360,82 @@ private final class DLNAService {
             }
         }
         os_log(.default, "MediaTrace SSDP received %{public}d response(s), %{public}d LOCATION value(s)", responseCount, locations.count)
-        return locations.compactMap(deviceDescription)
+        logs.append("收到 SSDP 响应：\(responseCount) 条")
+        logs.append("发现 LOCATION：\(locations.count) 个")
+        let orderedLocations = locations.sorted()
+        let resultLock = NSLock()
+        var parsed = [(index: Int, device: [String: Any]?, logs: [String])]()
+        DispatchQueue.concurrentPerform(iterations: orderedLocations.count) { index in
+            let location = orderedLocations[index]
+            var itemLogs = ["读取 XML：\(location)"]
+            let device = deviceDescription(location: location, logs: &itemLogs)
+            resultLock.lock(); parsed.append((index, device, itemLogs)); resultLock.unlock()
+        }
+        var devices = [[String: Any]]()
+        for result in parsed.sorted(by: { $0.index < $1.index }) {
+            logs.append(contentsOf: result.logs)
+            if let device = result.device { devices.append(device) }
+        }
+        logs.append("搜索完成：\(devices.count) 个可投屏设备")
+        return (devices.sorted { ($0["name"] as? String ?? "") < ($1["name"] as? String ?? "") }, logs)
     }
 
-    private func deviceDescription(location: String) -> [String: Any]? {
+    private func readDeviceDescription(_ url: URL) -> Data? {
+        var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 1.5
+        let semaphore = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var result: Data?
+        URLSession.shared.dataTask(with: request) { data, response, _ in
+            if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode), let data {
+                lock.lock(); result = data; lock.unlock()
+            }
+            semaphore.signal()
+        }.resume()
+        _ = semaphore.wait(timeout: .now() + 1.8)
+        lock.lock(); defer { lock.unlock() }
+        return result
+    }
+
+    private func deviceDescription(location: String, logs: inout [String]) -> [String: Any]? {
         guard let locationURL = URL(string: location) else {
+            logs.append("跳过：LOCATION 地址无效")
             os_log(.error, "MediaTrace invalid SSDP LOCATION: %{public}@", location); return nil
         }
-        guard let data = try? Data(contentsOf: locationURL) else {
+        guard let data = readDeviceDescription(locationURL) else {
+            logs.append("跳过：设备 XML 读取失败")
             os_log(.error, "MediaTrace could not read device description: %{public}@", location); return nil
         }
         let delegate = DeviceDescriptionParser()
         let parser = XMLParser(data: data); parser.delegate = delegate
         guard parser.parse() else {
+            logs.append("跳过：设备 XML 解析失败")
             os_log(.error, "MediaTrace invalid device XML: %{public}@", location); return nil
         }
-        guard !delegate.controlURL.isEmpty else {
+        let fallback = delegate.deviceType.localizedCaseInsensitiveContains("MediaRenderer")
+            && delegate.fallbackControlURLs.count == 1 ? delegate.fallbackControlURLs[0] : ""
+        let selectedControlURL = delegate.controlURL.isEmpty ? fallback : delegate.controlURL
+        guard !selectedControlURL.isEmpty else {
+            logs.append("跳过：XML 中没有 AVTransport controlURL")
             os_log(.error, "MediaTrace device has no AVTransport controlURL: %{public}@", location); return nil
         }
         let base = URL(string: delegate.urlBase).flatMap { $0.scheme == nil ? nil : $0 } ?? locationURL
-        guard let controlURL = URL(string: delegate.controlURL, relativeTo: base)?.absoluteURL else {
-            os_log(.error, "MediaTrace invalid AVTransport controlURL: %{public}@", delegate.controlURL); return nil
+        let controlURL: URL?
+        if let absolute = URL(string: selectedControlURL), absolute.scheme != nil {
+            controlURL = absolute
+        } else {
+            var root = URLComponents(url: base, resolvingAgainstBaseURL: true)
+            root?.path = selectedControlURL.hasPrefix("/") ? selectedControlURL : "/" + selectedControlURL
+            root?.query = nil; root?.fragment = nil
+            controlURL = root?.url
         }
+        guard let controlURL else {
+            logs.append("跳过：AVTransport controlURL 无效（\(selectedControlURL)）")
+            os_log(.error, "MediaTrace invalid AVTransport controlURL: %{public}@", selectedControlURL); return nil
+        }
+        logs.append("识别 AVTransport：\(controlURL.absoluteString)")
+        logs.append("加入设备：\(delegate.friendlyName) · \(controlURL.host ?? "未知主机")")
         return [
             "id": delegate.udn.isEmpty ? controlURL.absoluteString : delegate.udn,
             "name": delegate.friendlyName,
@@ -485,9 +554,9 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                 guard message["scope"] as? String == "dlna" else { throw DLNAError.message("不支持的原生消息") }
                 switch message["action"] as? String {
                 case "discover":
-                    let devices = try DLNAService.shared.discover()
-                    os_log(.default, "MediaTrace SSDP discovery completed: %{public}d device(s)", devices.count)
-                    payload = ["ok": true, "devices": devices]
+                    let result = try DLNAService.shared.discover()
+                    os_log(.default, "MediaTrace SSDP discovery completed: %{public}d device(s)", result.devices.count)
+                    payload = ["ok": true, "devices": result.devices, "logs": result.logs]
                 case "discoverAirPlay":
                     let devices = AirPlayDiscovery.shared.discover()
                     os_log(.default, "MediaTrace Bonjour AirPlay discovery completed: %{public}d device(s)", devices.count)

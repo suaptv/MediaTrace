@@ -12,6 +12,7 @@ if [ ! -f "$EXTENSION_DIR/manifest.json" ]; then
   exit 1
 fi
 
+node "$EXTENSION_DIR/scripts/sync-version.mjs"
 cp "$EXTENSION_DIR/manifest.json" "$STAGING_DIR/manifest.json"
 cp -R "$EXTENSION_DIR/src" "$STAGING_DIR/src"
 cp -R "$EXTENSION_DIR/assets" "$STAGING_DIR/assets"

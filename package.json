@@ -1,9 +1,11 @@
 {
   "name": "mediatrace-extension",
-  "version": "1.0.15",
+  "version": "1.0.18",
   "private": true,
   "type": "module",
   "scripts": {
+    "version:sync": "node ./scripts/sync-version.mjs",
+    "version:set": "node ./scripts/sync-version.mjs",
     "test": "node --test",
     "build:chromium-background": "node ./scripts/prepare-chromium-background.mjs",
     "build:chrome": "./scripts/build-chrome-crx.sh",

@@ -25,6 +25,8 @@ export function playbackHeadersForPage(pageUrl, requestHeaders = {}) {
       defaults = { Referer: "https://www.mgtv.com/", Origin: "https://www.mgtv.com" };
     } else if (/(?:^|\.)bilibili\.com$/i.test(page.hostname)) {
       defaults = { Referer: "https://www.bilibili.com/", Origin: "https://www.bilibili.com" };
+    } else if (/(?:^|\.)(?:douyin|iesdouyin)\.com$/i.test(page.hostname)) {
+      defaults = { Referer: "https://www.douyin.com/", Origin: "https://www.douyin.com" };
     }
   } catch { /* page URL may be unavailable for a restored tab */ }
   return normalizeHeaders({ ...defaults, ...requestHeaders });
@@ -47,9 +49,18 @@ function xmlValue(xml, localName) {
 
 export function parseDlnaDescription(xml, location) {
   const services = xml.match(/<(?:[\w-]+:)?service\b[^>]*>[\s\S]*?<\/(?:[\w-]+:)?service>/gi) ?? [];
-  const avTransport = services.find((service) => /urn:schemas-upnp-org:service:AVTransport:/i.test(xmlValue(service, "serviceType")));
-  if (!avTransport) throw new Error("设备描述中没有 AVTransport 服务");
-  const controlPath = xmlValue(avTransport, "controlURL");
+  const parsedServices = services.map((service) => ({
+    serviceType: xmlValue(service, "serviceType"),
+    serviceId: xmlValue(service, "serviceId"),
+    controlURL: xmlValue(service, "controlURL")
+  }));
+  const avTransport = parsedServices.find((service) => /AVTransport/i.test(service.serviceType))
+    ?? parsedServices.find((service) => /AVTransport/i.test(service.serviceId));
+  const controlledServices = parsedServices.filter((service) => service.controlURL);
+  const selected = avTransport ?? (/MediaRenderer/i.test(xmlValue(xml, "deviceType"))
+    && controlledServices.length === 1 ? controlledServices[0] : null);
+  if (!selected) throw new Error("设备描述中没有可确定的 AVTransport 服务");
+  const controlPath = selected.controlURL;
   if (!controlPath) throw new Error("AVTransport 服务缺少 controlURL");
   const urlBase = xmlValue(xml, "URLBase");
   const base = urlBase ? new URL(urlBase, location).href : location;

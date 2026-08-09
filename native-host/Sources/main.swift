@@ -78,13 +78,14 @@ final class AirPlayDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDel
 }
 
 final class DeviceXMLParser: NSObject, XMLParserDelegate {
-    var name = "DLNA 设备", udn = "", urlBase = "", controlPath = ""
-    private var text = "", serviceType = "", serviceControlPath = ""
+    var name = "DLNA 设备", udn = "", urlBase = "", deviceType = "", controlPath = ""
+    var fallbackControlPaths: [String] = []
+    private var text = "", serviceType = "", serviceID = "", serviceControlPath = ""
     private var inService = false
 
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
         text = ""
-        if elementName == "service" { inService = true; serviceType = ""; serviceControlPath = "" }
+        if elementName == "service" { inService = true; serviceType = ""; serviceID = ""; serviceControlPath = "" }
     }
     func parser(_ parser: XMLParser, foundCharacters string: String) { text += string }
     func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
@@ -92,10 +93,13 @@ final class DeviceXMLParser: NSObject, XMLParserDelegate {
         if elementName == "friendlyName" { name = value }
         else if elementName == "UDN" { udn = value }
         else if elementName == "URLBase" { urlBase = value }
+        else if elementName == "deviceType" { deviceType = value }
         else if inService && elementName == "serviceType" { serviceType = value }
+        else if inService && elementName == "serviceId" { serviceID = value }
         else if inService && elementName == "controlURL" { serviceControlPath = value }
         else if elementName == "service" {
-            if serviceType.contains("AVTransport") { controlPath = serviceControlPath }
+            if !serviceControlPath.isEmpty { fallbackControlPaths.append(serviceControlPath) }
+            if serviceType.localizedCaseInsensitiveContains("AVTransport") || serviceID.localizedCaseInsensitiveContains("AVTransport") { controlPath = serviceControlPath }
             inService = false
         }
         text = ""
@@ -260,9 +264,22 @@ final class DLNAHost {
     private func loadDevice(_ location: String) -> [String: Any]? {
         guard let locationURL = URL(string: location), let data = try? synchronousData(locationURL) else { return nil }
         let info = DeviceXMLParser(), parser = XMLParser(data: data); parser.delegate = info
-        guard parser.parse(), !info.controlPath.isEmpty else { return nil }
+        guard parser.parse() else { return nil }
+        let fallback = info.deviceType.localizedCaseInsensitiveContains("MediaRenderer")
+            && info.fallbackControlPaths.count == 1 ? info.fallbackControlPaths[0] : ""
+        let selectedControlPath = info.controlPath.isEmpty ? fallback : info.controlPath
+        guard !selectedControlPath.isEmpty else { return nil }
         let base = URL(string: info.urlBase).flatMap { $0.scheme == nil ? nil : $0 } ?? locationURL
-        guard let controlURL = URL(string: info.controlPath, relativeTo: base)?.absoluteURL else { return nil }
+        let controlURL: URL?
+        if let absolute = URL(string: selectedControlPath), absolute.scheme != nil {
+            controlURL = absolute
+        } else {
+            var root = URLComponents(url: base, resolvingAgainstBaseURL: true)
+            root?.path = selectedControlPath.hasPrefix("/") ? selectedControlPath : "/" + selectedControlPath
+            root?.query = nil; root?.fragment = nil
+            controlURL = root?.url
+        }
+        guard let controlURL else { return nil }
         return ["id": info.udn.isEmpty ? controlURL.absoluteString : info.udn, "name": info.name,
                 "location": location, "controlURL": controlURL.absoluteString, "host": controlURL.host ?? ""]
     }

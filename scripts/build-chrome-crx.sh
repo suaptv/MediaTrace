@@ -14,6 +14,7 @@ if [ ! -f "$PROJECT_DIR/manifest.json" ]; then
   exit 1
 fi
 
+node "$PROJECT_DIR/scripts/sync-version.mjs"
 node "$PROJECT_DIR/scripts/prepare-chromium-background.mjs"
 
 if [ -n "${MEDIATRACE_CHROME_BIN:-}" ]; then

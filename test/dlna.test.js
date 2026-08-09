@@ -59,6 +59,12 @@ test("adds Bilibili root referer and origin for DASH playback", () => {
   });
 });
 
+test("adds Douyin root referer and origin for protected MP4 playback", () => {
+  assert.deepEqual(playbackHeadersForPage("https://www.douyin.com/video/123456789"), {
+    Referer: "https://www.douyin.com/", Origin: "https://www.douyin.com"
+  });
+});
+
 test("resolves AVTransport control URL from a device description", () => {
   const xml = `<?xml version="1.0"?><root><URLBase>http://192.168.0.112:9030/</URLBase><device>
     <friendlyName>客厅播放器</friendlyName><UDN>uuid:renderer-1</UDN><serviceList><service>
@@ -70,4 +76,49 @@ test("resolves AVTransport control URL from a device description", () => {
     controlURL: "http://192.168.0.112:9030/upnp/control/AVTransport",
     host: "192.168.0.112:9030"
   });
+});
+
+test("recognizes Lebo-style AVTransport serviceId and relative control URL", () => {
+  const xml = `<?xml version="1.0"?><root><device><friendlyName>乐播投屏</friendlyName>
+    <UDN>uuid:lebo-renderer</UDN><serviceList><service>
+    <serviceId>urn:upnp-org:serviceId:AVTransport</serviceId>
+    <controlURL>service/avtransport/control</controlURL></service></serviceList></device></root>`;
+  assert.deepEqual(parseDlnaDescription(xml, "http://192.168.0.88:15000/dlna/renderer"), {
+    id: "uuid:lebo-renderer", name: "乐播投屏",
+    location: "http://192.168.0.88:15000/dlna/renderer",
+    controlURL: "http://192.168.0.88:15000/dlna/service/avtransport/control",
+    host: "192.168.0.88:15000"
+  });
+});
+
+test("parses a real HPPlay Lebo MediaRenderer description", () => {
+  const xml = `<?xml version="1.0"?><root xmlns="urn:schemas-upnp-org:device-1-0">
+    <device><deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>
+    <friendlyName>投屏电视（索尼）G5</friendlyName><manufacturer>Microsoft Corporation</manufacturer>
+    <UDN>uuid:0a2ef09a-8280-84f4-6fe6-6377164bae46</UDN><serviceList><service>
+    <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+    <serviceId>urn:upnp-org:serviceId:AVTransport</serviceId>
+    <controlURL>_urn:schemas-upnp-org:service:AVTransport_control</controlURL>
+    </service><service><serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType>
+    <controlURL>_urn:schemas-upnp-org:service:ConnectionManager_control</controlURL>
+    </service><service><serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType>
+    <controlURL>_urn:schemas-upnp-org:service:RenderingControl_control</controlURL>
+    </service></serviceList></device><URLBase>http://192.168.0.100:49152</URLBase></root>`;
+  assert.deepEqual(parseDlnaDescription(xml, "http://192.168.0.100:49152/description.xml"), {
+    id: "uuid:0a2ef09a-8280-84f4-6fe6-6377164bae46",
+    name: "投屏电视（索尼）G5",
+    location: "http://192.168.0.100:49152/description.xml",
+    controlURL: "http://192.168.0.100:49152/_urn:schemas-upnp-org:service:AVTransport_control",
+    host: "192.168.0.100:49152"
+  });
+});
+
+test("uses a single control service fallback only for a MediaRenderer", () => {
+  const xml = `<root><device><deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>
+    <friendlyName>乐播兼容接收器</friendlyName><serviceList><service>
+    <controlURL>/lebo/control</controlURL></service></serviceList></device></root>`;
+  assert.equal(parseDlnaDescription(xml, "http://192.168.0.90:18000/rootDesc").controlURL,
+    "http://192.168.0.90:18000/lebo/control");
+  assert.throws(() => parseDlnaDescription(xml.replace("MediaRenderer", "MediaServer"),
+    "http://192.168.0.90:18000/rootDesc"), /没有可确定的 AVTransport/);
 });

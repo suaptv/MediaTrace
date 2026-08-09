@@ -143,8 +143,15 @@ static class Program
     {
         var xml = XDocument.Parse(await Http.GetStringAsync(location));
         var service = xml.Descendants().FirstOrDefault(node => node.Name.LocalName == "service" &&
-            node.Elements().Any(child => child.Name.LocalName == "serviceType" && child.Value.Contains("AVTransport", StringComparison.OrdinalIgnoreCase)));
+            node.Elements().Any(child => (child.Name.LocalName == "serviceType" || child.Name.LocalName == "serviceId") &&
+                child.Value.Contains("AVTransport", StringComparison.OrdinalIgnoreCase)));
         var controlPath = service?.Elements().FirstOrDefault(node => node.Name.LocalName == "controlURL")?.Value.Trim();
+        var deviceType = xml.Descendants().FirstOrDefault(node => node.Name.LocalName == "deviceType")?.Value.Trim();
+        var fallbackControls = xml.Descendants().Where(node => node.Name.LocalName == "service")
+            .Select(node => node.Elements().FirstOrDefault(child => child.Name.LocalName == "controlURL")?.Value.Trim())
+            .Where(value => !string.IsNullOrEmpty(value)).ToArray();
+        if (string.IsNullOrEmpty(controlPath) && deviceType?.Contains("MediaRenderer", StringComparison.OrdinalIgnoreCase) == true
+            && fallbackControls.Length == 1) controlPath = fallbackControls[0];
         if (string.IsNullOrEmpty(controlPath)) return null;
         var locationUri = new Uri(location);
         var urlBase = xml.Descendants().FirstOrDefault(node => node.Name.LocalName == "URLBase")?.Value.Trim();

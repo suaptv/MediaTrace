@@ -37,4 +37,4 @@ const backgroundPath = join(stagingDir, "src/background.js");
 const media = (await readFile(mediaPath, "utf8")).replace(/^export\s+/gm, "");
 const dlna = (await readFile(dlnaPath, "utf8")).replace(/^export\s+/gm, "");
 const background = (await readFile(backgroundPath, "utf8")).replace(/^import\s+[^;]+;\s*/gm, "");
-await writeFile(backgroundPath, `// Safari 15.4+ Manifest V3 background bundle (generated)\n// macOS uses webRequest; iOS/iPadOS use content-script traffic observation.\nconst mediatraceIOS = /iPhone|iPad|iPod/.test(navigator.platform) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);\nglobalThis.MEDIATRACE_WEB_REQUEST_ENABLED = !mediatraceIOS;\n${media}\n${dlna}\n${background}`);
+await writeFile(backgroundPath, `// Safari 15.4+ Manifest V3 background bundle (generated)\n// macOS uses webRequest; iOS/iPadOS use content-script traffic observation.\nconst mediatraceIOS = /iPhone|iPad|iPod/.test(navigator.platform) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);\nglobalThis.MEDIATRACE_SAFARI_BUILD = true;\nglobalThis.MEDIATRACE_WEB_REQUEST_ENABLED = !mediatraceIOS;\n${media}\n${dlna}\n${background}`);

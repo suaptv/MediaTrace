@@ -38,6 +38,35 @@ export function inferYouTubeTrack(rawUrl) {
   return "unknown";
 }
 
+export function normalizeYouTubePlaybackUrl(rawUrl) {
+  let url;
+  try { url = new URL(rawUrl); } catch { return rawUrl; }
+  if (!/(?:^|\.)googlevideo\.com$/i.test(url.hostname) || !url.pathname.endsWith("/videoplayback")) return rawUrl;
+  // These parameters describe one byte-range request, not the signed media
+  // resource. Signature and `n` parameters must remain untouched.
+  for (const name of ["range", "rn", "rbuf", "alr"]) url.searchParams.delete(name);
+  return url.href;
+}
+
+export function youtubePlaybackKey(rawUrl) {
+  let url;
+  try { url = new URL(rawUrl); } catch { return null; }
+  if (!/(?:^|\.)googlevideo\.com$/i.test(url.hostname) || !url.pathname.endsWith("/videoplayback")) return null;
+  const mediaId = url.searchParams.get("id") || url.searchParams.get("source") || url.pathname;
+  const itag = url.searchParams.get("itag") || url.searchParams.get("mime") || "unknown";
+  return `youtube:${mediaId}:${itag}`;
+}
+
+export function inferDouyinMp4Track(rawUrl, contentType = "") {
+  let pathname = "";
+  try { pathname = decodeURIComponent(new URL(rawUrl).pathname).toLowerCase(); } catch { return "unknown"; }
+  if (/\/media-audio(?:[\/_-]|$)/.test(pathname)) return "audio";
+  if (/\/media-video(?:[\/_-]|$)/.test(pathname)) return "video";
+  const type = contentType.toLowerCase();
+  if (type.startsWith("audio/")) return "audio";
+  return "unknown";
+}
+
 export function inferM4sTrack(rawUrl, contentType = "") {
   let name = "";
   try { name = new URL(rawUrl).pathname.toLowerCase(); } catch { return "unknown"; }
@@ -369,4 +398,10 @@ export function formatDuration(seconds) {
   const m = Math.floor((total % 3600) / 60);
   const s = total % 60;
   return h ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}` : `${m}:${String(s).padStart(2, "0")}`;
+}
+
+export function selectPageBatchEntries(entries, boundary, preserveInitial = false) {
+  const all = [...entries];
+  const recent = all.filter(([, item]) => Number(item?.detectedAt || 0) >= Number(boundary || 0));
+  return preserveInitial && recent.length === 0 ? all : recent;
 }

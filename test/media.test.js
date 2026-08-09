@@ -1,6 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { classifyUrl, formatDuration, inferM4sTrack, inferTencentM3u8, inferYouTubeTrack, isTencentIndexedSegment, isTencentSvpSegment, mediaRootKey, parseFlvMetadata, parseM3u8, segmentEndSeconds, streamGroupKey, tencentVideoGroupKey, youkuPlaylistGroupKey, youkuVideoId } from "../src/core/media.js";
+import { classifyUrl, formatDuration, inferDouyinMp4Track, inferM4sTrack, inferTencentM3u8, inferYouTubeTrack, isTencentIndexedSegment, isTencentSvpSegment, mediaRootKey, normalizeYouTubePlaybackUrl, parseFlvMetadata, parseM3u8, segmentEndSeconds, selectPageBatchEntries, streamGroupKey, tencentVideoGroupKey, youkuPlaylistGroupKey, youkuVideoId, youtubePlaybackKey } from "../src/core/media.js";
+
+test("selects a new page batch atomically and preserves initial URL canonicalization", () => {
+  const entries = [["old", { detectedAt: 100 }], ["new", { detectedAt: 220 }]];
+  assert.deepEqual(selectPageBatchEntries(entries, 200, false).map(([key]) => key), ["new"]);
+  assert.deepEqual(selectPageBatchEntries([["early", { detectedAt: 100 }]], 200, true).map(([key]) => key), ["early"]);
+  assert.deepEqual(selectPageBatchEntries([["old", { detectedAt: 100 }]], 200, false), []);
+});
 
 test("classifies media using URL and content type", () => {
   assert.equal(classifyUrl("https://cdn.test/video.MP4?token=x"), "mp4");
@@ -18,6 +25,21 @@ test("distinguishes YouTube progressive and DASH tracks", () => {
   assert.equal(inferYouTubeTrack("https://rr.googlevideo.com/videoplayback?itag=18&mime=video%2Fmp4"), "muxed");
   assert.equal(inferYouTubeTrack("https://rr.googlevideo.com/videoplayback?itag=137&mime=video%2Fmp4"), "video");
   assert.equal(inferYouTubeTrack("https://rr.googlevideo.com/videoplayback?itag=140&mime=audio%2Fmp4"), "audio");
+});
+
+test("normalizes and groups YouTube byte-range requests", () => {
+  const first = "https://rr1.googlevideo.com/videoplayback?id=asset&itag=137&range=0-999&rn=1&rbuf=0&expire=1&sig=signed&n=throttled";
+  const second = "https://rr1.googlevideo.com/videoplayback?id=asset&itag=137&range=1000-1999&rn=2&rbuf=12&expire=1&sig=signed&n=throttled";
+  const normalized = normalizeYouTubePlaybackUrl(first);
+  assert.equal(new URL(normalized).searchParams.has("range"), false);
+  assert.equal(new URL(normalized).searchParams.get("sig"), "signed");
+  assert.equal(new URL(normalized).searchParams.get("n"), "throttled");
+  assert.equal(youtubePlaybackKey(first), youtubePlaybackKey(second));
+});
+
+test("distinguishes Douyin split MP4 video and audio tracks", () => {
+  assert.equal(inferDouyinMp4Track("https://v11-weba.douyinvod.com/path/media-video-avc1/?mime_type=video_mp4"), "video");
+  assert.equal(inferDouyinMp4Track("https://v11-weba.douyinvod.com/path/media-audio-und-mp4a/?mime_type=video_mp4"), "audio");
 });
 
 test("distinguishes Bilibili M4S video and audio tracks", () => {

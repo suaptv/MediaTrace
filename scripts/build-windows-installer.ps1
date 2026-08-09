@@ -4,6 +4,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 $ProjectDir = Split-Path -Parent $PSScriptRoot
+$null = & node (Join-Path $ProjectDir "scripts\sync-version.mjs")
+if ($LASTEXITCODE -ne 0) { throw "Version synchronization failed." }
 $Package = Get-Content (Join-Path $ProjectDir "package.json") -Raw | ConvertFrom-Json
 $Version = [string]$Package.version
 $Rid = if ($Architecture -eq "arm64") { "win-arm64" } else { "win-x64" }
@@ -44,4 +46,3 @@ if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed." }
 
 Write-Host "Windows installer created:"
 Write-Host (Join-Path $ProjectDir "dist\windows\MediaTrace-Setup-$Version-$Architecture.exe")
-

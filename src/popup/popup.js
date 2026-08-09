@@ -13,8 +13,11 @@ const autoCastNextInput = document.querySelector("#auto-cast-next");
 const toast = document.querySelector("#toast");
 const airplayHelper = document.querySelector("#airplay-helper");
 const airplayHelperList = document.querySelector("#airplay-helper-list");
+const ssdpLogPanel = document.querySelector("#ssdp-log-panel");
+const ssdpLog = document.querySelector("#ssdp-log");
 let tabId;
 let refreshTimer;
+let renderedFirstId = null;
 
 async function readDetectionPreference() {
   const fallback = { detectionPreference: null, detectionEnabled: null };
@@ -41,6 +44,11 @@ let toastTimer;
 const DEFAULT_DLNA_STATE = { dlnaDevices: [], dlnaRememberDevice: true, dlnaSelectedDeviceId: null, dlnaConnectedDeviceIds: [], dlnaAutoCastNext: false,
   castDeviceType: "dlna", airplayDevices: [], airplaySelectedDeviceId: null };
 let dlnaState = { ...DEFAULT_DLNA_STATE };
+
+function updateSsdpLog(lines) {
+  const values = Array.isArray(lines) ? lines.filter(Boolean).map(String) : [];
+  ssdpLog.textContent = values.length ? values.join("\n") : "没有返回搜索日志";
+}
 
 function normalizeDlnaState(value) {
   return {
@@ -74,9 +82,11 @@ function statusText(item) {
     const codec = /^avc1/i.test(item.codecs || "") ? " · H.264" : /^(?:hvc1|hev1)/i.test(item.codecs || "") ? " · H.265" : /^av01/i.test(item.codecs || "") ? " · AV1" : /^mp4a/i.test(item.codecs || "") ? " · AAC" : "";
     return `${track}${quality}${codec}`;
   }
-  if (item.kind === "youtube") return `YouTube 点播 · ${item.mediaTrack === "muxed" ? "音视频合并" : item.mediaTrack === "audio" ? "音频轨" : item.mediaTrack === "video" ? "视频轨" : "媒体轨"}`;
+  if (item.kind === "youtube") return `YouTube 点播 · ${item.audioUrl || item.mediaTrack === "muxed" ? "音视频合并" : item.mediaTrack === "audio" ? "音频轨" : item.mediaTrack === "video" ? "视频轨" : "媒体轨"}`;
   if (item.kind === "flv") return `${item.streamType === "live" ? "直播" : "点播"} · 已读取 ${(item.bytesRead / 1024).toFixed(0)} KB 片头`;
   if (item.kind === "m3u8") return item.streamType === "live" ? "HLS 直播" : item.streamType === "vod" ? "HLS 点播" : "HLS 播放列表已解析";
+  if (item.kind === "mp4" && item.audioUrl) return "抖音点播 · 音视频合并流";
+  if (item.kind === "mp4" && item.mediaTrack === "audio") return "抖音点播 · 音频轨";
   if (item.kind === "mp4" && item.bytesRead) return `已读取 ${(item.bytesRead / 1024).toFixed(0)} KB 元数据`;
   return item.duration == null ? "未找到时长" : "播放列表已解析";
 }
@@ -109,9 +119,13 @@ async function cast(item, button) {
 }
 
 function render(items) {
-  list.replaceChildren(); summary.textContent = `发现 ${items.length} 个媒体资源`;
-  if (!items.length) { list.innerHTML = '<div class="empty">暂未发现媒体流<br><small>请先播放视频，然后重新打开面板</small></div>'; return; }
-  for (const item of items) {
+  const orderedItems = [...items].sort((a, b) => Number(b.detectedAt || 0) - Number(a.detectedAt || 0));
+  const nextFirstId = orderedItems[0]?.id ?? null;
+  const firstItemChanged = Boolean(nextFirstId && nextFirstId !== renderedFirstId);
+  renderedFirstId = nextFirstId;
+  list.replaceChildren(); summary.textContent = `发现 ${orderedItems.length} 个媒体资源`;
+  if (!orderedItems.length) { list.innerHTML = '<div class="empty">暂未发现媒体流<br><small>请先播放视频，然后重新打开面板</small></div>'; return; }
+  for (const item of orderedItems) {
     const node = template.content.cloneNode(true);
     node.querySelector(".badge").textContent = item.kind.toUpperCase();
     node.querySelector(".badge").classList.add(item.kind);
@@ -129,6 +143,7 @@ function render(items) {
     }));
     list.append(node);
   }
+  if (firstItemChanged) document.querySelector("main").scrollTop = 0;
 }
 
 function renderDevices() {
@@ -199,17 +214,38 @@ async function load() {
     summary.textContent = "检测功能已关闭";
     list.innerHTML = '<div class="empty">打开“自动检测”后，扩展会监测 M3U8、MP4、FLV、M4S 和分片流</div>'; return;
   }
-  const response = await api.runtime.sendMessage({ type: "GET_MEDIA", tabId });
-  const items = Array.isArray(response?.items) ? response.items : [];
+  const response = await api.runtime.sendMessage({ type: "GET_MEDIA", tabId, pageUrl: tab?.url || "" });
+  const items = Array.isArray(response?.items)
+    ? [...response.items].sort((a, b) => Number(b.detectedAt || 0) - Number(a.detectedAt || 0))
+    : [];
   render(items);
   if (!response) summary.textContent = "检测后台正在重新载入";
-  if (items.some((item) => item.status === "loading")) refreshTimer = setTimeout(() => load().catch(() => {}), 500);
+  refreshTimer = setTimeout(() => load().catch(() => {}), items.some((item) => item.status === "loading") ? 500 : 800);
 }
+
+api.runtime.onMessage.addListener((message) => {
+  if (message?.type !== "MEDIA_UPDATED" || tabId == null || message.tabId !== tabId) return undefined;
+  clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(() => load().catch(() => {}), 100);
+  return undefined;
+});
 
 document.querySelector("#media-tab").addEventListener("click", () => showPanel("media"));
 document.querySelector("#dlna-tab").addEventListener("click", () => showPanel("dlna"));
 document.querySelector("#connected-devices").addEventListener("click", () => { renderConnectedDevices(); showPanel("connected"); });
 document.querySelector("#back-to-devices").addEventListener("click", () => showPanel("dlna"));
+document.querySelector("#toggle-ssdp-log").addEventListener("click", (event) => {
+  const willShow = ssdpLogPanel.hidden;
+  ssdpLogPanel.hidden = !willShow;
+  ssdpLogPanel.open = willShow;
+  event.currentTarget.textContent = willShow ? "隐藏日志" : "搜索日志";
+});
+document.querySelector("#copy-ssdp-log").addEventListener("click", async (event) => {
+  event.preventDefault();
+  await navigator.clipboard.writeText(ssdpLog.textContent);
+  event.currentTarget.textContent = "已复制";
+  setTimeout(() => { event.currentTarget.textContent = "复制"; }, 1200);
+});
 document.querySelector("#find-airplay-address").addEventListener("click", async (event) => {
   const button = event.currentTarget; button.disabled = true; button.textContent = "搜索中…";
   airplayHelper.hidden = false; airplayHelperList.innerHTML = '<div class="empty compact">正在通过 Bonjour 搜索…</div>';
@@ -243,12 +279,15 @@ document.querySelector("#find-airplay-address").addEventListener("click", async 
 document.querySelector("#refresh-devices").addEventListener("click", async (event) => {
   const button = event.currentTarget;
   button.disabled = true; button.textContent = "搜索中…"; dlnaStatus.textContent = "正在搜索局域网设备…";
+  updateSsdpLog([`[${new Date().toLocaleTimeString()}] 开始 SSDP 搜索`, "等待原生服务发送 M-SEARCH…"]);
   const response = await api.runtime.sendMessage({ type: "DISCOVER_DLNA" }).catch((error) => ({ error: error.message }));
   button.disabled = false; button.textContent = "刷新搜索";
   if (!response || response.error) {
     const message = response?.error || "设备搜索后台无响应，请重新打开面板";
+    updateSsdpLog(Array.isArray(response?.ssdpLog) && response.ssdpLog.length ? response.ssdpLog : [`[失败] ${message}`]);
     dlnaStatus.textContent = "搜索失败"; showToast("搜索失败", message, "error"); return;
   }
+  updateSsdpLog(response.ssdpLog);
   dlnaState = normalizeDlnaState({ ...dlnaState, ...response }); renderDevices();
   const count = dlnaState.dlnaDevices.length;
   dlnaStatus.textContent = `搜索完成 · ${count} 个设备`;

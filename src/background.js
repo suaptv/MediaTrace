@@ -1,9 +1,10 @@
-import { classifyUrl, getFlvInfo, getM3u8Info, getMp4Duration, inferM4sTrack, inferTencentM3u8, inferYouTubeTrack, isTencentIndexedSegment, isTencentSvpSegment, mediaRootKey, segmentEndSeconds, streamGroupKey, tencentVideoGroupKey, youkuPlaylistGroupKey, youkuVideoId } from "./core/media.js";
+import { classifyUrl, getFlvInfo, getM3u8Info, getMp4Duration, inferDouyinMp4Track, inferM4sTrack, inferTencentM3u8, inferYouTubeTrack, isTencentIndexedSegment, isTencentSvpSegment, mediaRootKey, normalizeYouTubePlaybackUrl, segmentEndSeconds, selectPageBatchEntries, streamGroupKey, tencentVideoGroupKey, youkuPlaylistGroupKey, youkuVideoId, youtubePlaybackKey } from "./core/media.js";
 import { castOverHttp, normalizeHeaders, parseDlnaDescription, playbackHeadersForPage, seekOverHttp } from "./core/dlna.js";
 
 const api = globalThis.browser ?? globalThis.chrome;
 const actionApi = api.action ?? api.browserAction;
 const webRequestEnabled = globalThis.MEDIATRACE_WEB_REQUEST_ENABLED !== false;
+const safariBuild = globalThis.MEDIATRACE_SAFARI_BUILD === true;
 const byTab = new Map();
 const hlsTabs = new Set();
 const hlsSegmentGroupsByTab = new Map();
@@ -24,14 +25,33 @@ const autoCastInFlightTabs = new Set();
 const dlnaSeekStateByTab = new Map();
 const hydratedTabs = new Set();
 const tabOperationQueues = new Map();
-const NATIVE_APP_ID = "app.mediatrace";
+const tabResetPromises = new Map();
+const documentTokenByTab = new Map();
+const preparedDocumentByTab = new Map();
+const pageGenerationByTab = new Map();
+const pendingNavigationByTab = new Map();
+const documentStartedAtByTab = new Map();
+const documentSettleTimers = new Map();
+const staleMediaUrlsByTab = new Map();
+const recentTabByOrigin = new Map();
+const NATIVE_APP_ID = "com.sjw.mediatrace";
 const MAX_ITEMS = 150;
 const METADATA_TIMEOUT_MS = 6000;
 // The HLS manifest normally arrives before its fMP4 fragments. A short grace
 // period only covers request-event reordering without delaying DASH discovery.
 const M4S_CLASSIFY_DELAY_MS = 250;
-const BILIBILI_M4S_SETTLE_DELAY_MS = 900;
+// On a cold Bilibili load, network M4S requests often arrive before the page
+// publishes playurlSSRData/__playinfo__. Buffer traffic for one fixed window;
+// authoritative page data wins, and traffic is committed only as a fallback.
+const BILIBILI_M4S_SETTLE_DELAY_MS = 3000;
 let enabled = false;
+let detectionPreferenceReady = false;
+let lastDetectedAt = 0;
+
+function nextDetectedAt() {
+  lastDetectedAt = Math.max(Date.now(), lastDetectedAt + 1);
+  return lastDetectedAt;
+}
 
 async function readDetectionPreference() {
   const fallback = { detectionPreference: null, detectionEnabled: null };
@@ -65,9 +85,17 @@ function createId() {
   return `${hex.slice(0, 4).join("")}-${hex.slice(4, 6).join("")}-${hex.slice(6, 8).join("")}-${hex.slice(8, 10).join("")}-${hex.slice(10).join("")}`;
 }
 
-readDetectionPreference().then((value) => {
+const detectionPreferenceReadyPromise = readDetectionPreference().then((value) => {
   enabled = value;
+  detectionPreferenceReady = true;
   updateBadge();
+  return value;
+}).catch(() => {
+  // Fail closed, but release queued startup candidates so they do not remain
+  // retained for the lifetime of a non-persistent background worker.
+  enabled = false;
+  detectionPreferenceReady = true;
+  return false;
 });
 
 function updateBadge() {
@@ -77,7 +105,7 @@ function updateBadge() {
 
 function updateTabBadge(tabId) {
   if (tabId == null || tabId < 0) return;
-  const count = byTab.get(tabId)?.size ?? 0;
+  const count = pendingNavigationByTab.get(tabId)?.baseline?.size ?? byTab.get(tabId)?.size ?? 0;
   const text = enabled ? (count > 99 ? "99+" : String(count)) : "";
   actionApi.setBadgeText({ tabId, text });
   actionApi.setBadgeBackgroundColor({ tabId, color: "#007AFF" });
@@ -147,9 +175,26 @@ function registerHlsManifestChildren(tabId, segmentUrls = []) {
 
 async function hydrateTab(tabId) {
   if (hydratedTabs.has(tabId)) return storeFor(tabId);
+  await tabResetPromises.get(tabId)?.catch(() => {});
+  if (hydratedTabs.has(tabId)) return storeFor(tabId);
   const key = mediaStorageKey(tabId);
   const saved = (await api.storage.local.get({ [key]: [] }))?.[key];
-  const entries = Array.isArray(saved) ? saved.filter((entry) => Array.isArray(entry) && entry.length === 2) : [];
+  const currentPageUrl = pageUrlByTab.get(tabId) ?? "";
+  const savedPageMatches = saved && !Array.isArray(saved) && saved.pageUrl === currentPageUrl;
+  const hadGeneration = pageGenerationByTab.has(tabId);
+  let currentGeneration = pageGenerationByTab.get(tabId);
+  if (!currentGeneration && savedPageMatches) {
+    currentGeneration = saved.generation || createId();
+    pageGenerationByTab.set(tabId, currentGeneration);
+  }
+  // New snapshots are tied to the exact top-level URL. Legacy array snapshots
+  // have no page identity and are intentionally discarded once the current URL
+  // is known, otherwise a suspended Safari worker can restore the previous page.
+  const savedEntries = Array.isArray(saved) ? (!currentPageUrl && !currentGeneration ? saved : [])
+    : savedPageMatches
+      && ((!hadGeneration && !saved.generation) || saved.generation === currentGeneration)
+      && Array.isArray(saved?.entries) ? saved.entries : [];
+  const entries = savedEntries.filter((entry) => Array.isArray(entry) && entry.length === 2);
   // Network listeners can capture media before the non-persistent background
   // has restored this tab. Keep those fresh entries instead of replacing them
   // with an older (often empty) storage snapshot when the popup opens.
@@ -162,7 +207,13 @@ async function hydrateTab(tabId) {
 }
 
 async function persistTab(tabId) {
-  await api.storage.local.set({ [mediaStorageKey(tabId)]: [...storeFor(tabId).entries()] });
+  const generation = pageGenerationByTab.get(tabId) ?? createId();
+  pageGenerationByTab.set(tabId, generation);
+  await api.storage.local.set({ [mediaStorageKey(tabId)]: {
+    generation,
+    pageUrl: pageUrlByTab.get(tabId) ?? "",
+    entries: [...storeFor(tabId).entries()]
+  } });
 }
 
 function enqueueTabOperation(tabId, operation) {
@@ -198,6 +249,22 @@ function isBilibiliPage(rawUrl) {
   try { return /(?:^|\.)bilibili\.com$/i.test(new URL(rawUrl).hostname); } catch { return false; }
 }
 
+function rememberRecentTab(tabId, rawUrl) {
+  if (tabId == null || tabId < 0 || !rawUrl) return;
+  try {
+    const parsed = new URL(rawUrl);
+    if (/^https?:$/.test(parsed.protocol)) recentTabByOrigin.set(parsed.origin, tabId);
+  } catch { /* unavailable tab URL */ }
+}
+
+function comparablePageUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.hash = "";
+    return parsed.href;
+  } catch { return ""; }
+}
+
 async function resolveWorkerTab(details) {
   const origin = requestPageOrigin(details);
   if (!origin) return null;
@@ -207,12 +274,41 @@ async function resolveWorkerTab(details) {
     try { return tab.id != null && new URL(tab.url).origin === origin; } catch { return false; }
   });
   if (matches.length === 1) return matches[0].id;
+  const contextUrls = [details.documentUrl, details.originUrl]
+    .map(comparablePageUrl).filter(Boolean);
+  const exactMatches = matches.filter((tab) => {
+    const knownUrls = [tab.url, pageUrlByTab.get(tab.id)].map(comparablePageUrl).filter(Boolean);
+    return contextUrls.some((url) => knownUrls.includes(url));
+  });
+  if (exactMatches.length === 1) return exactMatches[0].id;
+  // With Safari's "Open pages in tabs: Never" setting, each browser window
+  // has its own active tab. Query the frontmost window instead of treating all
+  // active tabs across all windows as equivalent. Do this live because an MV3
+  // background worker may have slept through the window-created event.
+  try {
+    const focusedWindow = await api.windows?.getLastFocused?.();
+    const focusedMatches = matches.filter((tab) => tab.windowId === focusedWindow?.id);
+    const focusedActive = focusedMatches.filter((tab) => tab.active);
+    if (focusedActive.length === 1) {
+      recentTabByOrigin.set(origin, focusedActive[0].id);
+      return focusedActive[0].id;
+    }
+    if (focusedMatches.length === 1) {
+      recentTabByOrigin.set(origin, focusedMatches[0].id);
+      return focusedMatches[0].id;
+    }
+  } catch { /* windows API unavailable; continue with recorded tab state */ }
+  const recentTabId = recentTabByOrigin.get(origin);
+  if (matches.some((tab) => tab.id === recentTabId)) return recentTabId;
   const activeMatches = matches.filter((tab) => tab.active);
   return activeMatches.length === 1 ? activeMatches[0].id : null;
 }
 
 function addNetworkCandidate(details, contentType = "") {
-  if (!enabled || !classifyUrl(details.url, contentType)) return;
+  // Do not check `enabled` here. On a cold non-persistent worker the setting
+  // has not been restored yet; addCandidate queues these first requests until
+  // detectionPreferenceReadyPromise settles, then applies the real setting.
+  if (!classifyUrl(details.url, contentType)) return;
   if (details.tabId >= 0) {
     if ([details.initiator, details.documentUrl, details.originUrl].some(isTencentVideoPage)) {
       tencentVideoTabs.add(details.tabId);
@@ -223,7 +319,11 @@ function addNetworkCandidate(details, contentType = "") {
   // Requests started by a page Service Worker can arrive with tabId = -1.
   // Only recover them when their initiator maps unambiguously to one page tab.
   void resolveWorkerTab(details).then((tabId) => {
-    if (tabId != null) addCandidate(tabId, details.url, contentType, "worker-network");
+    if (tabId == null) return;
+    if ([details.initiator, details.documentUrl, details.originUrl].some(isTencentVideoPage)) {
+      tencentVideoTabs.add(tabId);
+    }
+    addCandidate(tabId, details.url, contentType, "worker-network");
   });
 }
 
@@ -234,10 +334,37 @@ function clearPendingM4s(tabId) {
   pendingM4sByTab.delete(tabId);
 }
 
-function resetTab(tabId) {
+function staleMediaKeys(url, kind = "") {
+  const keys = [url];
+  try {
+    // Segment URLs usually change continuously. Suppress their whole stream
+    // group after a clear, otherwise the next TS fragment immediately makes
+    // the list appear populated again.
+    if (kind === "stream") keys.push(`stream:${streamGroupKey(url)}`);
+    if (kind === "youtube") keys.push(`youtube:${youtubePlaybackKey(url) ?? url}`);
+  } catch { /* malformed captured URL */ }
+  return keys;
+}
+
+function resetTab(tabId, suppressExisting = false, reason = "unspecified") {
+  if (suppressExisting) {
+    const staleUrls = staleMediaUrlsByTab.get(tabId) ?? new Set();
+    for (const item of byTab.get(tabId)?.values() ?? []) {
+      if (item?.url) for (const key of staleMediaKeys(item.url, item.kind)) staleUrls.add(key);
+      if (item?.audioUrl) for (const key of staleMediaKeys(item.audioUrl)) staleUrls.add(key);
+    }
+    staleMediaUrlsByTab.set(tabId, staleUrls);
+  } else staleMediaUrlsByTab.delete(tabId);
+  pageGenerationByTab.set(tabId, createId());
+  pendingNavigationByTab.delete(tabId);
+  const documentSettleTimer = documentSettleTimers.get(tabId);
+  if (documentSettleTimer) clearTimeout(documentSettleTimer);
+  documentSettleTimers.delete(tabId);
   byTab.delete(tabId);
   hydratedTabs.delete(tabId);
-  void api.storage.local.remove(mediaStorageKey(tabId));
+  const removal = api.storage.local.remove(mediaStorageKey(tabId));
+  tabResetPromises.set(tabId, removal);
+  void removal.finally(() => { if (tabResetPromises.get(tabId) === removal) tabResetPromises.delete(tabId); });
   hlsTabs.delete(tabId);
   hlsSegmentGroupsByTab.delete(tabId);
   hlsManifestChildGroupsByTab.delete(tabId);
@@ -248,6 +375,48 @@ function resetTab(tabId) {
   bilibiliSsrTabs.delete(tabId);
   dlnaSeekStateByTab.delete(tabId);
   updateTabBadge(tabId);
+  notifyPopupMediaChanged(tabId);
+}
+
+function notifyPopupMediaChanged(tabId) {
+  try {
+    const pending = api.runtime.sendMessage({ type: "MEDIA_UPDATED", tabId });
+    if (pending?.catch) pending.catch(() => {});
+  } catch { /* popup is closed */ }
+}
+
+function beginNavigationBatch(tabId, url, changedAt = Date.now(), force = false) {
+  if (tabId == null || tabId < 0 || !url || (!force && pageUrlByTab.get(tabId) === url)) return;
+  const current = pendingNavigationByTab.get(tabId);
+  pendingNavigationByTab.set(tabId, {
+    url,
+    changedAt: Math.min(Number(current?.changedAt) || Number(changedAt) || Date.now(), Number(changedAt) || Date.now()),
+    baseline: current?.baseline ?? new Map(storeFor(tabId))
+  });
+}
+
+function commitNavigationBatch(tabId, url, changedAt = Date.now(), reason = "navigation-settled") {
+  if (tabId == null || tabId < 0 || !url) return;
+  const pending = pendingNavigationByTab.get(tabId);
+  if (!pending && pageUrlByTab.get(tabId) === url) return;
+  const boundary = Number(pending?.changedAt) || Number(changedAt) || Date.now();
+  const current = storeFor(tabId);
+  const documentStartedAt = Number(documentStartedAtByTab.get(tabId) || 0);
+  const initialCanonicalization = documentStartedAt > 0 && boundary - documentStartedAt < 10000;
+  const nextEntries = selectPageBatchEntries(current.entries(), boundary, initialCanonicalization);
+  pageUrlByTab.set(tabId, url);
+  rememberRecentTab(tabId, url);
+  pageGenerationByTab.set(tabId, createId());
+  byTab.set(tabId, new Map(nextEntries));
+  for (const item of storeFor(tabId).values()) item.pageUrl = url;
+  pendingNavigationByTab.delete(tabId);
+  hydratedTabs.add(tabId);
+  staleMediaUrlsByTab.delete(tabId);
+  reconcileHlsSegments(tabId);
+  reconcileBilibiliDashTracks(tabId);
+  updateTabBadge(tabId);
+  void persistTab(tabId);
+  notifyPopupMediaChanged(tabId);
 }
 
 function resetAllTabs() {
@@ -262,9 +431,19 @@ function resetAllTabs() {
   hlsMediaRootsByTab.clear();
   hlsChildPlaylistsByTab.clear();
   pageUrlByTab.clear();
+  pageGenerationByTab.clear();
+  staleMediaUrlsByTab.clear();
+  recentTabByOrigin.clear();
   tencentVideoTabs.clear();
   byTab.clear();
   hydratedTabs.clear();
+  tabResetPromises.clear();
+  documentTokenByTab.clear();
+  preparedDocumentByTab.clear();
+  pendingNavigationByTab.clear();
+  documentStartedAtByTab.clear();
+  for (const timer of documentSettleTimers.values()) clearTimeout(timer);
+  documentSettleTimers.clear();
   void api.storage.local.get(null).then((values) => api.storage.local.remove(
     Object.keys(values).filter((key) => key.startsWith("mediaTab:"))
   ));
@@ -276,6 +455,8 @@ function resetAllTabs() {
 
 function commitCandidate(tabId, url, contentType, source, kind, requestHeaders = {}, deferEffects = false) {
   const store = storeFor(tabId);
+  if (kind === "youtube") url = normalizeYouTubePlaybackUrl(url);
+  const itemPageUrl = pageUrlByTab.get(tabId) ?? "";
   const youkuVid = youkuVideoId(url);
   if (youkuVid && kind !== "m3u8" && store.has(`youku:${youkuVid}`)) return;
   // Once the first playlist for a Youku vid arrives it becomes the single
@@ -287,13 +468,20 @@ function commitCandidate(tabId, url, contentType, source, kind, requestHeaders =
   }
   const key = kind === "m3u8"
     ? youkuPlaylistGroupKey(url) ?? tencentVideoGroupKey(url, source === "tencent-ts-derived" || tencentVideoTabs.has(tabId)) ?? url
-    : kind === "stream" ? streamGroupKey(url) : url;
-  const existing = store.get(key);
+    : kind === "stream" ? streamGroupKey(url) : kind === "youtube" ? youtubePlaybackKey(url) ?? url : url;
+  let existing = store.get(key);
+  // A media URL may be reused across episodes or arrive after a missed Safari
+  // navigation event. Never merge entries across different top-level pages.
+  if (existing && existing.pageUrl !== itemPageUrl) {
+    store.delete(key);
+    existing = null;
+  }
   if (existing && kind === "stream") {
     existing.url = url;
     existing.segmentCount += 1;
-    existing.detectedAt = Date.now();
+    existing.detectedAt = nextDetectedAt();
     existing.duration = Math.max(existing.duration ?? 0, segmentEndSeconds(url) ?? 0) || null;
+    notifyPopupMediaChanged(tabId);
     return;
   }
   if (existing) {
@@ -304,6 +492,9 @@ function commitCandidate(tabId, url, contentType, source, kind, requestHeaders =
     } else if (kind === "youtube") {
       const inferred = inferYouTubeTrack(url);
       if (inferred !== "unknown") existing.mediaTrack = inferred;
+    } else if (kind === "mp4") {
+      const inferred = inferDouyinMp4Track(url, contentType);
+      if (inferred !== "unknown") existing.mediaTrack = inferred;
     }
     return;
   }
@@ -312,9 +503,10 @@ function commitCandidate(tabId, url, contentType, source, kind, requestHeaders =
   const dashMetadata = m4sKey ? bilibiliDashMetadataByTab.get(tabId)?.get(m4sKey) : null;
   const item = {
     id: createId(), url, kind, source, domain: hostname,
+    pageUrl: itemPageUrl,
     duration: kind === "stream" ? segmentEndSeconds(url) : null,
     streamType: kind === "stream" ? "live" : null,
-    mediaTrack: kind === "m4s" ? inferM4sTrack(url, contentType) : kind === "youtube" ? inferYouTubeTrack(url) : null,
+    mediaTrack: kind === "m4s" ? inferM4sTrack(url, contentType) : kind === "youtube" ? inferYouTubeTrack(url) : kind === "mp4" ? inferDouyinMp4Track(url, contentType) : null,
     resolution: dashMetadata ? { width: dashMetadata.width, height: dashMetadata.height } : null,
     qualityId: dashMetadata?.qualityId ?? null,
     qualityLabel: dashMetadata?.qualityLabel ?? null,
@@ -323,7 +515,7 @@ function commitCandidate(tabId, url, contentType, source, kind, requestHeaders =
     // DASH/M4S on protected sites is validated with a small native Range
     // request so Referer/Cookie/User-Agent are not stripped by browser fetch.
     status: ["stream", "youtube"].includes(kind) ? "ready" : "idle", error: null, bytesRead: null,
-    segmentCount: kind === "stream" ? 1 : null, detectedAt: Date.now(),
+    segmentCount: kind === "stream" ? 1 : null, detectedAt: nextDetectedAt(),
     requestHeaders: normalizeHeaders(requestHeaders)
   };
   store.set(key, item);
@@ -331,6 +523,7 @@ function commitCandidate(tabId, url, contentType, source, kind, requestHeaders =
   if (!deferEffects) {
     updateTabBadge(tabId);
     maybeAutoCast(tabId, item);
+    notifyPopupMediaChanged(tabId);
   }
 }
 
@@ -374,6 +567,7 @@ function flushPendingM4s(tabId) {
   }
   updateTabBadge(tabId);
   void persistTab(tabId);
+  notifyPopupMediaChanged(tabId);
 }
 
 function reconcileBilibiliDashTracks(tabId) {
@@ -404,6 +598,49 @@ function reconcileBilibiliDashTracks(tabId) {
   updateTabBadge(tabId);
 }
 
+function reconcileDouyinMp4Tracks(tabId) {
+  const store = storeFor(tabId);
+  const items = [...store.values()].filter((item) => item.kind === "mp4" && ["video", "audio"].includes(item.mediaTrack));
+  const videos = items.filter((item) => item.mediaTrack === "video");
+  const audios = items.filter((item) => item.mediaTrack === "audio");
+  if (!videos.length || !audios.length) return;
+  const sessionKey = (item) => {
+    try {
+      const parsed = new URL(item.url);
+      return parsed.searchParams.get("l") || parsed.searchParams.get("dy_q") || "";
+    } catch { return ""; }
+  };
+  for (const video of videos) {
+    const key = sessionKey(video);
+    const audio = audios.filter((candidate) => !key || sessionKey(candidate) === key)
+      .sort((a, b) => Math.abs(a.detectedAt - video.detectedAt) - Math.abs(b.detectedAt - video.detectedAt))[0];
+    if (!audio) continue;
+    video.audioUrl = audio.url;
+    video.requestHeaders = { ...audio.requestHeaders, ...video.requestHeaders };
+  }
+  for (const [key, item] of store) {
+    if (item.kind === "mp4" && item.mediaTrack === "audio" && videos.some((video) => video.audioUrl === item.url)) store.delete(key);
+  }
+  updateTabBadge(tabId);
+}
+
+function reconcileYouTubeTracks(tabId) {
+  const store = storeFor(tabId);
+  const items = [...store.values()].filter((item) => item.kind === "youtube");
+  const videos = items.filter((item) => item.mediaTrack === "video");
+  const audios = items.filter((item) => item.mediaTrack === "audio");
+  if (!videos.length || !audios.length) return;
+  for (const video of videos) {
+    const audio = audios.slice().sort((a, b) => Math.abs(a.detectedAt - video.detectedAt) - Math.abs(b.detectedAt - video.detectedAt))[0];
+    video.audioUrl = audio.url;
+    video.requestHeaders = { ...audio.requestHeaders, ...video.requestHeaders };
+  }
+  for (const [key, item] of store) {
+    if (item.kind === "youtube" && item.mediaTrack === "audio" && videos.some((video) => video.audioUrl === item.url)) store.delete(key);
+  }
+  updateTabBadge(tabId);
+}
+
 function queueM4s(tabId, url, contentType, source) {
   let pending = pendingM4sByTab.get(tabId);
   if (!pending) {
@@ -420,25 +657,44 @@ function queueM4s(tabId, url, contentType, source) {
     try { return /(?:^|\.)bilivideo\.(?:com|cn)$/i.test(new URL(url).hostname); } catch { return false; }
   })();
   const existingTimer = pendingM4sTimers.get(tabId);
-  if (isBilibili && existingTimer != null) clearTimeout(existingTimer);
-  if (isBilibili || existingTimer == null) {
+  if (existingTimer == null) {
     const delay = isBilibili ? BILIBILI_M4S_SETTLE_DELAY_MS : M4S_CLASSIFY_DELAY_MS;
     pendingM4sTimers.set(tabId, setTimeout(() => flushPendingM4s(tabId), delay));
   }
 }
 
 function addCandidate(tabId, url, contentType = "", source = "network", requestHeaders = requestHeadersByUrl.get(url) ?? {}) {
-  if (!enabled || tabId < 0) return;
+  if (tabId < 0) return;
+  if (!detectionPreferenceReady) {
+    const queuedPageUrl = pageUrlByTab.get(tabId) ?? "";
+    void detectionPreferenceReadyPromise.then(() => {
+      // Do not replay a startup request into a different page when navigation
+      // completed while Safari/Chromium storage was still initializing.
+      if (queuedPageUrl && pageUrlByTab.get(tabId) !== queuedPageUrl) return;
+      addCandidate(tabId, url, contentType, source, requestHeaders);
+    });
+    return;
+  }
+  if (!enabled) return;
   const kind = classifyUrl(url, contentType);
   if (!kind) return;
   const fromTencentPage = tencentVideoTabs.has(tabId) || isTencentVideoPage(pageUrlByTab.get(tabId));
 
   if (kind === "stream") {
+    // Tencent exposes signed TS requests first. Convert those requests before
+    // applying generic stream-group suppression; Tencent episodes can share a
+    // broad CDN group even though their derived playlists are different.
     const inferredPlaylist = inferTencentM3u8(url, fromTencentPage);
     if (inferredPlaylist) {
       addCandidate(tabId, inferredPlaylist, "application/vnd.apple.mpegurl", "tencent-ts-derived");
       return;
     }
+  }
+
+  const staleUrls = staleMediaUrlsByTab.get(tabId);
+  if (staleUrls && staleMediaKeys(url, kind).some((key) => staleUrls.has(key))) return;
+
+  if (kind === "stream") {
     // Tencent SVP segments are implementation details, not playable entries.
     // If an unfamiliar filename cannot be converted, keep it out of the store.
     if (isTencentSvpSegment(url) || fromTencentPage && isTencentIndexedSegment(url)) return;
@@ -459,6 +715,12 @@ function addCandidate(tabId, url, contentType = "", source = "network", requestH
     return;
   }
   if (kind === "m4s") {
+    const fromBilibili = isBilibiliPage(pageUrlByTab.get(tabId)) || (() => {
+      try { return /(?:^|\.)bilivideo\.(?:com|cn)$/i.test(new URL(url).hostname); } catch { return false; }
+    })();
+    // Safari uses Bilibili's complete page JSON exclusively. Do not let
+    // request-level M4S traffic create a second, inconsistent result path.
+    if (safariBuild && fromBilibili) return;
     // playurlSSRData is authoritative on Bilibili. Once available, ignore
     // request-level M4S discoveries so the popup only contains logical pairs.
     if (bilibiliSsrTabs.has(tabId)) return;
@@ -467,6 +729,8 @@ function addCandidate(tabId, url, contentType = "", source = "network", requestH
     return;
   }
   commitCandidate(tabId, url, contentType, source, kind, requestHeaders);
+  if (kind === "mp4" && inferDouyinMp4Track(url, contentType) !== "unknown") reconcileDouyinMp4Tracks(tabId);
+  if (kind === "youtube") reconcileYouTubeTracks(tabId);
 }
 
 function rememberRequestHeaders(details) {
@@ -497,8 +761,15 @@ if (webRequestEnabled && api.webRequest) {
 }
 
 api.tabs.onRemoved.addListener((tabId) => {
-  resetTab(tabId);
+  resetTab(tabId, false, "tabs.onRemoved");
+  for (const [origin, recentTabId] of recentTabByOrigin) {
+    if (recentTabId === tabId) recentTabByOrigin.delete(origin);
+  }
+  documentTokenByTab.delete(tabId);
+  preparedDocumentByTab.delete(tabId);
   pageUrlByTab.delete(tabId);
+  pageGenerationByTab.delete(tabId);
+  staleMediaUrlsByTab.delete(tabId);
   tencentVideoTabs.delete(tabId);
   autoCastDeviceByTab.delete(tabId);
   autoCastPendingTabs.delete(tabId);
@@ -510,19 +781,27 @@ api.tabs.onRemoved.addListener((tabId) => {
     return api.storage.local.set({ dlnaAutoCastSessions: sessions });
   });
 });
+if (api.tabs.onActivated?.addListener) {
+  api.tabs.onActivated.addListener(({ tabId }) => {
+    void api.tabs.get(tabId).then((tab) => rememberRecentTab(tabId, tab.url), () => {});
+  });
+}
 api.tabs.onUpdated.addListener((tabId, info) => {
   if (info.url && pageUrlByTab.get(tabId) !== info.url) {
-    if (pageUrlByTab.has(tabId) && autoCastDeviceByTab.has(tabId)) autoCastPendingTabs.add(tabId);
-    pageUrlByTab.set(tabId, info.url);
-    resetTab(tabId);
-    if (isTencentVideoPage(info.url)) tencentVideoTabs.add(tabId);
-    else tencentVideoTabs.delete(tabId);
-  } else if (info.status === "loading") {
-    // A normal reload keeps the same URL, so URL comparison alone cannot
-    // distinguish it. Clear this tab as soon as the new document starts.
-    resetTab(tabId);
+    beginNavigationBatch(tabId, info.url);
   }
 });
+
+if (api.webNavigation?.onHistoryStateUpdated?.addListener) {
+  api.webNavigation.onHistoryStateUpdated.addListener((details) => {
+    if (details.frameId === 0) beginNavigationBatch(details.tabId, details.url);
+  });
+}
+if (api.webNavigation?.onReferenceFragmentUpdated?.addListener) {
+  api.webNavigation.onReferenceFragmentUpdated.addListener((details) => {
+    if (details.frameId === 0) beginNavigationBatch(details.tabId, details.url);
+  });
+}
 
 async function enrich(tabId, item) {
   if (!item || item.status === "ready" || item.status === "error") return;
@@ -535,7 +814,7 @@ async function enrich(tabId, item) {
     const playbackHeaders = playbackHeadersForPage(pageUrl, item.requestHeaders);
     if (!playbackHeaders["User-Agent"] && navigator.userAgent) playbackHeaders["User-Agent"] = navigator.userAgent;
     const protectedSite = (() => {
-      try { return /(?:^|\.)(?:mgtv|xiaohongshu|bilibili)\.com$/i.test(new URL(pageUrl).hostname); } catch { return false; }
+      try { return /(?:^|\.)(?:mgtv|xiaohongshu|bilibili|douyin|iesdouyin)\.com$/i.test(new URL(pageUrl).hostname); } catch { return false; }
     })();
     const decodeBase64 = (value) => {
       const binary = atob(value); const bytes = new Uint8Array(binary.length);
@@ -602,7 +881,14 @@ async function getDlnaSettings() {
 }
 
 async function saveDevices(devices, selectedId) {
-  const unique = [...new Map(devices.filter((device) => device?.id && device?.controlURL).map((device) => [device.id, device])).values()];
+  const compact = devices.filter((device) => device?.id && device?.controlURL).map((device) => ({
+    id: String(device.id),
+    name: String(device.name || "DLNA 设备").slice(0, 200),
+    controlURL: String(device.controlURL),
+    host: String(device.host || "").slice(0, 300),
+    manual: Boolean(device.manual)
+  }));
+  const unique = [...new Map(compact.map((device) => [device.id, device])).values()];
   await api.storage.local.set({ dlnaDevices: unique, dlnaSelectedDeviceId: selectedId ?? null });
   return unique;
 }
@@ -612,21 +898,24 @@ async function resolveManualDevice(input) {
   if (!address) throw new Error("请输入设备描述地址或 AVTransport Control URL");
   let parsed;
   try { parsed = new URL(address); } catch { throw new Error("设备地址格式不正确"); }
-  const looksLikeDescription = /\.xml$/i.test(parsed.pathname) || /(?:description|desc|device)/i.test(parsed.pathname);
-  if (!looksLikeDescription) {
-    return { ...input, id: input.id || createId(), controlURL: parsed.href, host: parsed.host, manual: true };
+  let response;
+  try { response = await fetch(parsed.href, { cache: "no-store" }); }
+  catch { return { ...input, id: input.id || createId(), controlURL: parsed.href, host: parsed.host, manual: true }; }
+  if (response.ok) {
+    const text = await response.text();
+    if (/<(?:[\w-]+:)?(?:root|device)\b/i.test(text)) {
+      const resolved = parseDlnaDescription(text, response.url || parsed.href);
+      return { ...resolved, name: input.name?.trim() || resolved.name, manual: true };
+    }
   }
-  const response = await fetch(parsed.href, { cache: "no-store" });
-  if (!response.ok) throw new Error("读取设备描述失败，HTTP " + response.status);
-  const resolved = parseDlnaDescription(await response.text(), parsed.href);
-  return { ...resolved, name: input.name?.trim() || resolved.name, manual: true };
+  return { ...input, id: input.id || createId(), controlURL: parsed.href, host: parsed.host, manual: true };
 }
 
 async function discoverDlna() {
   const current = await getDlnaSettings();
   const response = await nativeDlna({ action: "discover" });
   const devices = await saveDevices([...current.dlnaDevices, ...(response.devices ?? [])], current.dlnaSelectedDeviceId);
-  return { ...current, dlnaDevices: devices };
+  return { ...current, dlnaDevices: devices, ssdpLog: Array.isArray(response.logs) ? response.logs : [] };
 }
 
 async function discoverAirPlay() {
@@ -718,21 +1007,95 @@ async function seekDlna(tabId, rawPosition) {
 }
 
 api.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type === "PAGE_NAVIGATION_INTENT") {
+    // Compatibility with an older content script. A click is only an intent:
+    // Safari may open it in another window, so never mutate the sender tab.
+    // tabs/webNavigation/content URL observers report the committed navigation.
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (message?.type === "PAGE_DOCUMENT_STARTED") {
+    const tabId = sender.tab?.id ?? message.tabId;
+    if (tabId == null || tabId < 0 || !message.documentToken) { sendResponse({ ok: false }); return false; }
+    if (documentTokenByTab.get(tabId) !== message.documentToken) {
+      const previousToken = documentTokenByTab.get(tabId);
+      documentTokenByTab.set(tabId, message.documentToken);
+      documentStartedAtByTab.set(tabId, Date.now());
+      const documentUrl = message.url || sender.tab?.url || "";
+      preparedDocumentByTab.delete(tabId);
+      if (previousToken) beginNavigationBatch(tabId, documentUrl, Date.now() - 1500, true);
+      else pageUrlByTab.set(tabId, documentUrl);
+      const previousTimer = documentSettleTimers.get(tabId);
+      if (previousTimer) clearTimeout(previousTimer);
+      documentSettleTimers.set(tabId, setTimeout(() => {
+        documentSettleTimers.delete(tabId);
+        if (pendingNavigationByTab.has(tabId)) {
+          commitNavigationBatch(tabId, pendingNavigationByTab.get(tabId).url || documentUrl,
+            pendingNavigationByTab.get(tabId).changedAt, "document-url-settled");
+        }
+      }, 2000));
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
   if (message?.type === "BILIBILI_DASH_METADATA") {
     const tabId = sender.tab?.id ?? message.tabId;
     if (tabId == null || tabId < 0) { sendResponse({ ok: false }); return false; }
-    const entries = (Array.isArray(message.entries) ? message.entries : [])
+    if (message.documentToken && documentTokenByTab.get(tabId)
+      && message.documentToken !== documentTokenByTab.get(tabId)) {
+      sendResponse({ ok: false, stale: true }); return false;
+    }
+    const currentPageUrl = pageUrlByTab.get(tabId);
+    if (message.pageUrl && currentPageUrl && message.pageUrl !== currentPageUrl
+      && message.pageUrl !== pendingNavigationByTab.get(tabId)?.url) {
+      sendResponse({ ok: false, stale: true }); return false;
+    }
+    if (message.pageUrl && !currentPageUrl) pageUrlByTab.set(tabId, message.pageUrl);
+    let entries = (Array.isArray(message.entries) ? message.entries : [])
       .filter((entry) => entry?.key);
-    const metadata = new Map(entries
-      .map((entry) => [String(entry.key).toLowerCase(), entry]));
+    const authoritativeSnapshot = ["playurlSSRData", "window.__playinfo__", "window.playinfo", "window.playurl-api"].includes(message.source);
+    if (authoritativeSnapshot && bilibiliSsrTabs.has(tabId) && !pendingNavigationByTab.has(tabId)) {
+      const previousEntries = [...new Set(bilibiliDashMetadataByTab.get(tabId)?.values() ?? [])];
+      const representations = new Map();
+      for (const entry of [...previousEntries, ...entries]) {
+        if (!entry || typeof entry.url !== "string") continue;
+        const representationKey = [entry.mediaTrack || "unknown", Number(entry.qualityId) || 0,
+          String(entry.codecs || "unknown").toLowerCase(), Number(entry.width) || 0,
+          Number(entry.height) || 0, entry.url].join("|").toLowerCase();
+        representations.set(representationKey, entry);
+      }
+      entries = [...representations.values()];
+    }
+    if (authoritativeSnapshot && bilibiliSsrTabs.has(tabId) && !pendingNavigationByTab.has(tabId)) {
+      const existingVideoCount = [...storeFor(tabId).values()]
+        .filter((item) => item.kind === "m4s" && item.mediaTrack === "video").length;
+      const incomingVideoCount = entries
+        .filter((entry) => entry.mediaTrack === "video" && typeof entry.url === "string").length;
+      // __playinfo__ commonly contains only the currently selected quality.
+      // Never let that smaller snapshot replace an already available master
+      // snapshot containing all qualities for this same BV/EP page.
+      if (existingVideoCount > incomingVideoCount) {
+        sendResponse({ ok: true, preservedRicherSnapshot: true });
+        return false;
+      }
+    }
+    const metadata = new Map();
+    for (const entry of entries) {
+      metadata.set(String(entry.key).toLowerCase(), entry);
+      // Traffic candidates are still matched by the final path component.
+      // Do not let that compatibility alias become the identity used to
+      // collect or deduplicate complete page-variable snapshots.
+      const fileKey = String(entry.fileKey || "").toLowerCase();
+      if (fileKey && !metadata.has(fileKey)) metadata.set(fileKey, entry);
+    }
     bilibiliDashMetadataByTab.set(tabId, metadata);
-    if (message.source === "playurlSSRData" || message.source === "window.__playinfo__") {
-      if (!bilibiliSsrTabs.has(tabId)) {
-        bilibiliSsrTabs.add(tabId);
-        clearPendingM4s(tabId);
-        for (const [key, item] of storeFor(tabId)) {
-          if (item.kind === "m4s") storeFor(tabId).delete(key);
-        }
+    if (authoritativeSnapshot) {
+      // This payload is a complete snapshot. Replace the previous Bilibili
+      // DASH batch so two SPA pages can never coexist in the popup store.
+      bilibiliSsrTabs.add(tabId);
+      clearPendingM4s(tabId);
+      for (const [key, item] of storeFor(tabId)) {
+        if (item.kind === "m4s") storeFor(tabId).delete(key);
       }
       const audio = entries.filter((entry) => entry.mediaTrack === "audio" && typeof entry.url === "string")
         .sort((a, b) => Number(b.bandwidth || 0) - Number(a.bandwidth || 0))[0];
@@ -804,28 +1167,44 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
     reconcileBilibiliDashTracks(tabId);
     updateTabBadge(tabId);
     void persistTab(tabId);
+    notifyPopupMediaChanged(tabId);
     sendResponse({ ok: true });
     return false;
   }
   if (message?.type === "PAGE_NAVIGATED") {
     const tabId = sender.tab?.id ?? message.tabId;
-    if (tabId != null && tabId >= 0 && pageUrlByTab.get(tabId) !== message.url) {
-      if (pageUrlByTab.has(tabId) && autoCastDeviceByTab.has(tabId)) autoCastPendingTabs.add(tabId);
-      pageUrlByTab.set(tabId, message.url);
-      resetTab(tabId);
-      if (isTencentVideoPage(message.url)) tencentVideoTabs.add(tabId);
-      else tencentVideoTabs.delete(tabId);
-    }
+    commitNavigationBatch(tabId, message.url, message.changedAt, "content.PAGE_NAVIGATED");
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (message?.type === "PAGE_NAVIGATION_STARTED") {
+    const tabId = sender.tab?.id ?? message.tabId;
+    beginNavigationBatch(tabId, message.url, message.changedAt);
     sendResponse({ ok: true });
     return false;
   }
   if (message?.type === "DISCOVERED_URL") {
     const tabId = sender.tab?.id ?? message.tabId;
     if (tabId == null || tabId < 0) { sendResponse({ ok: false }); return false; }
+    if (message.documentToken && documentTokenByTab.get(tabId)
+      && message.documentToken !== documentTokenByTab.get(tabId)) {
+      sendResponse({ ok: false, stale: true }); return false;
+    }
+    const currentPageUrl = pageUrlByTab.get(tabId);
+    if (message.pageUrl && currentPageUrl && message.pageUrl !== currentPageUrl
+      && message.pageUrl !== pendingNavigationByTab.get(tabId)?.url) {
+      sendResponse({ ok: false, stale: true }); return false;
+    }
+    if (message.pageUrl && !currentPageUrl) pageUrlByTab.set(tabId, message.pageUrl);
+    const acceptedPageUrl = message.pageUrl || pageUrlByTab.get(tabId) || "";
     enqueueTabOperation(tabId, async () => {
       enabled = await readDetectionPreference();
       if (!enabled) return;
+      if (acceptedPageUrl && pageUrlByTab.get(tabId) !== acceptedPageUrl
+        && pendingNavigationByTab.get(tabId)?.url !== acceptedPageUrl) return;
       await hydrateTab(tabId);
+      if (acceptedPageUrl && pageUrlByTab.get(tabId) !== acceptedPageUrl
+        && pendingNavigationByTab.get(tabId)?.url !== acceptedPageUrl) return;
       addCandidate(tabId, message.url, message.contentType, message.source ?? "dom");
       await persistTab(tabId);
     }).then(() => sendResponse({ ok: true }), () => sendResponse({ ok: false }));
@@ -836,7 +1215,12 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
       enabled = await readDetectionPreference();
       if (!enabled) return { items: [], enabled };
       await hydrateTab(message.tabId);
-      const items = [...storeFor(message.tabId).values()].sort((a, b) => b.detectedAt - a.detectedAt);
+      const store = pendingNavigationByTab.get(message.tabId)?.baseline ?? storeFor(message.tabId);
+      // GET_MEDIA is a read operation. Navigation observers own lifecycle
+      // resets; opening the popup must never delete badge-visible entries due
+      // to harmless URL spelling differences such as a trailing slash or
+      // query normalization performed by the site/browser.
+      const items = [...store.values()].sort((a, b) => b.detectedAt - a.detectedAt);
       // Return captured addresses immediately. Metadata enrichment continues in
       // the background so a slow playlist/server cannot block the popup list.
       for (const item of items) void enrich(message.tabId, item).then(() => persistTab(message.tabId));
@@ -861,7 +1245,15 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
   if (message?.type === "CLEAR_MEDIA") {
-    resetTab(message.tabId); sendResponse({ ok: true }); return false;
+    const keepBilibiliAuthoritativeMode = bilibiliSsrTabs.has(message.tabId);
+    // Keep the cleared player's current URLs suppressed until a real page
+    // reload/navigation resets the tab. The player may keep requesting the
+    // same media after the popup is cleared.
+    resetTab(message.tabId, true, "popup.CLEAR_MEDIA");
+    // Manual clear must not downgrade a page that already supplied complete
+    // playurlSSRData/__playinfo__ into request-traffic fallback mode.
+    if (keepBilibiliAuthoritativeMode) bilibiliSsrTabs.add(message.tabId);
+    sendResponse({ ok: true }); return false;
   }
   if (message?.type === "GET_DLNA") {
     getDlnaSettings().then(sendResponse); return true;
