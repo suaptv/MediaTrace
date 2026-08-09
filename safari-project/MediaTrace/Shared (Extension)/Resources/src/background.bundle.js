@@ -588,7 +588,7 @@ const documentStartedAtByTab = new Map();
 const documentSettleTimers = new Map();
 const staleMediaUrlsByTab = new Map();
 const recentTabByOrigin = new Map();
-const NATIVE_APP_ID = "com.sjw.mediatrace";
+const NATIVE_APP_ID = "app.mediatrace";
 const MAX_ITEMS = 150;
 const METADATA_TIMEOUT_MS = 6000;
 // The HLS manifest normally arrives before its fMP4 fragments. A short grace
